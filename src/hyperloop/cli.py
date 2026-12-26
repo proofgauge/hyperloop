@@ -55,7 +55,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return _run(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+def _run(args: argparse.Namespace) -> int:
     cmd = args.command or "list"
 
     if cmd == "list":
@@ -67,15 +75,18 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "simulate":
         payload = telemetry_payload(args.preset, _overrides(args))
         if args.json:
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(payload, indent=2, allow_nan=False))
         else:
             m = payload["metrics"]
             print(f"hyperloop :: {get_preset(args.preset).title}")
             for k in (
                 "trip_time_min", "peak_speed_kmh", "peak_mach", "peak_accel_g", "peak_power_mw", "peak_regen_mw",
-                "kantrowitz_margin", "cruise_regime", "energy_regen_kwh", "wh_per_pax_km", "wh_per_tonne_km",
+                "kantrowitz_margin", "cruise_regime", "energy_regen_kwh", "energy_net_kwh",
+                "wh_per_pax_km", "wh_per_tonne_km", "wh_per_payload_tonne_km",
             ):
                 v = m[k]
+                if v is None:
+                    continue
                 print(f"  {k:<22} {v:.3f}" if isinstance(v, float) else f"  {k:<22} {v}")
         return 0
 

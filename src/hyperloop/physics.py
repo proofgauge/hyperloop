@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
 import numpy as np
 
@@ -108,7 +109,12 @@ def kantrowitz_bypass_ratio(mach: float | np.ndarray, gamma: float = 1.4) -> flo
     the throat (annulus) and stands ahead of the pod.
     """
     m = np.asarray(mach, dtype=float)
-    out = normal_shock_total_pressure_ratio(np.maximum(m, 1.0), gamma) / area_mach_ratio(np.maximum(m, 1.0), gamma)
+    # The throat must pass the post-shock flow. A loss in total pressure
+    # increases the required area. Use downstream Mach for a stable high-M limit.
+    inv_m2 = (1.0 / np.maximum(m, 1.0)) ** 2
+    half = 0.5 * (gamma - 1)
+    downstream = np.sqrt((inv_m2 + half) / (gamma - half * inv_m2))
+    out = 1.0 / area_mach_ratio(downstream, gamma)
     return float(out) if np.isscalar(mach) or m.ndim == 0 else out
 
 
@@ -135,19 +141,17 @@ def subsonic_choke_mach(bypass: float, gamma: float = 1.4) -> float:
     return 0.5 * (lo + hi)
 
 
-def _solve_mach_for_bypass(bypass: float, fn, gamma: float, lo: float = 1.0, hi: float = 60.0) -> float:
-    """Solve fn(M) = bypass on the supersonic branch where fn decreases with M."""
-    if bypass >= fn(lo, gamma):
-        return lo
-    if bypass <= fn(hi, gamma):
-        return hi
-    for _ in range(90):
-        mid = 0.5 * (lo + hi)
-        if fn(mid, gamma) > bypass:
-            lo = mid
-        else:
-            hi = mid
-    return 0.5 * (lo + hi)
+@lru_cache(maxsize=128)
+def _passive_limits(bypass: float, gamma: float) -> tuple[float, float]:
+    """Compute the two passive limits once per gas and tube geometry."""
+    subsonic = subsonic_choke_mach(bypass, gamma)
+    if bypass <= kantrowitz_bypass_ratio(math.inf, gamma):
+        return subsonic, math.inf
+    # At restart the downstream Mach is exactly the subsonic choking Mach.
+    half = (gamma - 1) / 2
+    m2 = subsonic**2
+    restart = math.sqrt((1 + half * m2) / (gamma * m2 - half))
+    return subsonic, restart
 
 
 @dataclass(frozen=True)
@@ -189,11 +193,7 @@ def kantrowitz_state(
     m = max(float(mach), 1e-3)
 
     # Critical Mach numbers without compressor (isentropic subsonic limit, Kantrowitz restart)
-    m_sub = subsonic_choke_mach(bypass, gamma)
-    k_inf = kantrowitz_bypass_ratio(60.0, gamma)
-    m_k = 1.0 if bypass >= 1.0 else _solve_mach_for_bypass(bypass, kantrowitz_bypass_ratio, gamma)
-    if bypass <= k_inf:
-        m_k = math.inf
+    m_sub, m_k = _passive_limits(bypass, gamma)
 
     if m <= 1.0:
         required = 1.0 / area_mach_ratio(m, gamma)
@@ -275,18 +275,18 @@ class TripResult:
     a_mps2: np.ndarray
     phase: np.ndarray  # 0 accel, 1 cruise, 2 brake, 3 stopped
     mach: np.ndarray
-    power_mw: np.ndarray  # LIM electrical power (+ traction, - regen)
+    power_mw: np.ndarray  # net electrical power including compressor and hotel
     drag_aero_n: np.ndarray
     drag_mag_n: np.ndarray
     gap_mm: np.ndarray
-    metrics: dict[str, float] = field(default_factory=dict)
+    metrics: dict[str, float | str | None] = field(default_factory=dict)
 
     def state_at(self, phase_frac: float) -> int:
         """Index of the sample at a fraction of trip time."""
         f = min(max(phase_frac, 0.0), 1.0)
-        return round(f * (len(self.t_s) - 1))
+        return int(np.argmin(np.abs(self.t_s - f * self.t_s[-1])))
 
-    def telemetry(self) -> dict[str, float | str]:
+    def telemetry(self) -> dict[str, float | str | None]:
         return dict(self.metrics)
 
 
@@ -312,83 +312,80 @@ def _aero_drag(p: PodParams, v: float, ks: KantrowitzState, rho: float, a_pod: f
     return max(d, 0.0), p_comp
 
 
+def _motion(p: PodParams, dt: float, samples: int) -> tuple[np.ndarray, ...]:
+    """Symmetric S-curve. Each segment has constant jerk and a known duration."""
+    a, j = p.max_accel_g * G0, p.jerk_g_s * G0
+    distance = p.route_km * 1000.0
+    # Acceleration and braking together cover peak speed times acceleration time.
+    # Invert this distance for a short route with no cruise plateau.
+    if distance <= 2 * a**3 / j**2:
+        peak = (distance * math.sqrt(j) / 2) ** (2 / 3)
+    else:
+        peak = 2 * distance / (math.sqrt((a / j)**2 + 4 * distance / a) + a / j)
+    target = p.cruise_kmh / 3.6
+    v_max = min(target, peak)
+    ramp = min(a / j, math.sqrt(v_max / j))
+    hold = max(0.0, v_max / a - ramp)
+    cruise = max(0.0, distance / v_max - 2 * ramp - hold) if target < peak else 0.0
+    duration = 4 * ramp + 2 * hold + cruise
+    dt = min(dt, duration / (samples - 1))
+    if not math.isfinite(duration / dt) or duration / dt > 2_000_000:
+        raise ValueError("Too many samples for one trip. Increase dt or shorten the route.")
+    pieces = [(ramp, j, 0), (hold, 0, 0), (ramp, -j, 0), (cruise, 0, 1),
+              (ramp, -j, 2), (hold, 0, 2), (ramp, j, 2)]
+    t = x = v = acc = 0.0
+    blocks = [np.zeros((5, 1))]
+    for span, jerk, phase in pieces:
+        if span <= 4 * math.ulp(duration):
+            continue
+        u = np.linspace(0, span, math.ceil(span / dt) + 1)[1:]
+        block = np.vstack([
+            t + u,
+            x + u * (v + u * (acc / 2 + u * jerk / 6)),
+            v + u * (acc + u * jerk / 2),
+            acc + u * jerk,
+            np.full_like(u, phase),
+        ])
+        blocks.append(block)
+        t, x, v, acc = block[:4, -1]
+    times, positions, speed, accel, phases = np.hstack(blocks)
+    # The endpoint is known analytically. Remove only floating-point residue.
+    positions[-1], speed[-1], accel[-1], phases[-1] = distance, 0, 0, 3
+    return times, positions, speed, accel, phases.astype(int)
+
+
 def simulate_trip(params: PodParams, dt: float = 0.25, samples: int = 600) -> TripResult:
-    """Integrate a full station-to-station run with a jerk-limited LIM profile."""
+    """Simulate a station-to-station profile with maximum interval dt and minimum samples."""
     p = params
-    g = p.gravity
-    a_lim = max(p.max_accel_g, 0.005) * G0  # traction limit expressed in Earth g
-    j_lim = max(p.jerk_g_s, 1e-3) * G0
-    route = p.route_km * 1000.0
-    v_cruise = p.cruise_kmh / 3.6
+    for name in ("route_km", "cruise_kmh", "mass_kg", "max_accel_g", "jerk_g_s",
+                 "temperature_k", "tube_diameter_m", "eds_transition_mps"):
+        value = getattr(p, name)
+        if not 0 < value < math.inf:
+            raise ValueError(f"{name} must be finite and positive")
+    if not 0 < dt < math.inf or not isinstance(samples, int) or samples < 2:
+        raise ValueError("Use a positive finite dt and at least two samples")
+    if not 0 < p.lim_efficiency <= 1 or not 0 <= p.regen_efficiency <= 1:
+        raise ValueError("Invalid propulsion or regeneration efficiency")
+    if not 0.01 <= p.blockage <= 0.95 or not 0 <= p.compressor_mass_fraction <= 0.95:
+        raise ValueError("Blockage or compressor fraction outside the model range")
+    if not 0 <= p.tube_pressure_pa < math.inf or not 0 <= p.hotel_kw < math.inf:
+        raise ValueError("Pressure and hotel load must be finite and nonnegative")
+    if p.passengers < 0 or not 0 <= p.payload_kg <= p.mass_kg:
+        raise ValueError("Invalid passenger count or payload mass")
+    t_arr, x_arr, v_arr, a_arr, ph_arr = _motion(p, dt, samples)
     a_tube = math.pi * (p.tube_diameter_m / 2.0) ** 2
     a_pod = p.blockage * a_tube
     rho = p.tube_pressure_pa / (p.gas.r_specific * p.temperature_k)
     c_snd = speed_of_sound(p.gas, p.temperature_k)
-    weight = p.mass_kg * g
-
-    # Ideal jerk-limited speed profile: forward kinematic integration, then a
-    # backward braking envelope; drag is supplied by the LIM as tractive force.
-    dt = float(min(dt, max(route / v_cruise / 3000.0, 0.02)))
-    n_max = int(4 * route / max(v_cruise, 1.0) / dt) + 10000
-    vf = np.zeros(n_max)
-    af = np.zeros(n_max)
-    xf = np.zeros(n_max)
-    v = a = x = 0.0
-    i_end = n_max - 1
-    for i in range(1, n_max):
-        a_t = a_lim if v < v_cruise - a * a / (2.0 * j_lim) else 0.0
-        a += float(np.clip(a_t - a, -j_lim * dt, j_lim * dt))
-        v_prev = v
-        v = v + a * dt
-        if a_t == 0.0 and v >= v_cruise and a <= 0.0:
-            v = v_cruise
-        x += 0.5 * (v_prev + v) * dt
-        vf[i], af[i], xf[i] = v, a, x
-        if x >= route:
-            i_end = i
-            break
-    vf, af, xf = vf[: i_end + 1], af[: i_end + 1], xf[: i_end + 1]
-    # Backward pass: fastest speed from which the pod can still stop at the station
-    back_v, back_a, back_d = [0.0], [0.0], [0.0]
-    v = a = dist = 0.0
-    for _ in range(n_max):
-        a_t = -a_lim if v < v_cruise - a * a / (2.0 * j_lim) else 0.0
-        a += float(np.clip(a_t - a, -j_lim * dt, j_lim * dt))
-        v_prev = v
-        v = v - a * dt
-        if a_t == 0.0 and v >= v_cruise and a >= 0.0:
-            v = v_cruise
-        dist += 0.5 * (v_prev + v) * dt
-        back_v.append(v)
-        back_a.append(a)
-        back_d.append(dist)
-        if v >= v_cruise and a_t == 0.0:
-            break
-    back_v_arr = np.array(back_v)
-    back_a_arr = np.array(back_a)
-    back_d_arr = np.array(back_d)
-    remaining = np.maximum(route - xf, 0.0)
-    vb = np.interp(remaining, back_d_arr, back_v_arr)
-    ab = np.interp(remaining, back_d_arr, back_a_arr)
-    use_brake = vb < vf - 1e-9
-    v_arr = np.where(use_brake, vb, vf)
-    a_arr = np.where(use_brake, ab, af)
-    x_arr = np.concatenate([[0.0], np.cumsum(0.5 * (v_arr[1:] + v_arr[:-1]) * dt)])
-    x_arr *= route / x_arr[-1]
-    t_arr = np.arange(len(v_arr)) * dt
-    ph_arr = np.where(use_brake, 2, np.where(v_arr >= v_cruise * 0.999, 1, 0))
-    ph_arr[-1] = 3
-    v_arr[-1] = 0.0
-
+    weight = p.mass_kg * p.gravity
     mach = v_arr / c_snd
     n = len(t_arr)
     drag_a = np.zeros(n)
-    drag_m = np.zeros(n)
     p_comp = np.zeros(n)
     states: list[KantrowitzState] = []
-    table: dict[int, KantrowitzState] = {}
+    table: dict[float, KantrowitzState] = {}
     for i in range(n):
-        key = round(float(mach[i]) * 2000.0)
+        key = float(mach[i])
         ks = table.get(key)
         if ks is None:
             ks = kantrowitz_state(float(mach[i]), p.blockage, p.gas.gamma, p.compressor_mass_fraction)
@@ -399,20 +396,23 @@ def simulate_trip(params: PodParams, dt: float = 0.25, samples: int = 600) -> Tr
     gap = np.asarray(eds_gap_mm(v_arr, p.eds_transition_mps), dtype=float)
 
     f_trac = p.mass_kg * a_arr + drag_a + drag_m
-    power = np.where(f_trac >= 0, f_trac * v_arr / p.lim_efficiency, f_trac * v_arr * p.regen_efficiency)
-    power = power + p_comp + p.hotel_kw * 1000.0
-    power_mw = power / 1e6
+    mechanical = f_trac * v_arr
+    traction = np.maximum(mechanical, 0) / p.lim_efficiency
+    regen = np.maximum(-mechanical, 0) * p.regen_efficiency
+    power_mw = (traction - regen + p_comp + p.hotel_kw * 1000.0) / 1e6
 
-    # Energy accounting (J)
     dtv = np.diff(t_arr)
-    p_mid = 0.5 * (power[:-1] + power[1:])
-    e_traction = float(np.sum(np.clip(p_mid - p.hotel_kw * 1000.0, 0, None) * dtv))
-    e_regen = float(-np.sum(np.clip(p_mid - p.hotel_kw * 1000.0, None, 0) * dtv))
+
+    def joules(watts: np.ndarray) -> float:
+        return float(np.sum(0.5 * (watts[:-1] + watts[1:]) * dtv))
+
+    e_traction = joules(traction)
+    e_regen = joules(regen)
+    e_compressor = joules(p_comp)
     e_hotel = p.hotel_kw * 1000.0 * float(t_arr[-1])
-    e_net = e_traction - e_regen + e_hotel
+    e_net = e_traction - e_regen + e_compressor + e_hotel
     ke_peak = 0.5 * p.mass_kg * float(v_arr.max()) ** 2
-    pax = max(p.passengers, 1)
-    wh_per_pax_km = e_net / 3600.0 / (pax * p.route_km)
+    wh_per_km = e_net / (3600.0 * p.route_km)
 
     i_peak = int(np.argmax(v_arr))
     ks_peak = states[i_peak]
@@ -420,7 +420,7 @@ def simulate_trip(params: PodParams, dt: float = 0.25, samples: int = 600) -> Tr
     cruise_mask = ph_arr == 1
     m_cruise = float(np.median(mach[cruise_mask])) if cruise_mask.any() else float(mach[i_peak])
     ks_cruise = kantrowitz_state(m_cruise, p.blockage, p.gas.gamma, p.compressor_mass_fraction)
-    metrics: dict[str, float] = {
+    metrics: dict[str, float | str | None] = {
         "trip_time_s": float(t_arr[-1]),
         "trip_time_min": float(t_arr[-1] / 60.0),
         "route_km": float(p.route_km),
@@ -428,23 +428,28 @@ def simulate_trip(params: PodParams, dt: float = 0.25, samples: int = 600) -> Tr
         "peak_mach": float(mach.max()),
         "cruise_mach": m_cruise,
         "peak_accel_g": float(np.max(np.abs(a_arr)) / G0),
+        "peak_jerk_g_s": float(np.max(np.abs(np.diff(a_arr) / dtv)) / G0),
         "peak_power_mw": float(np.max(power_mw)),
-        "peak_regen_mw": float(-np.min(power_mw)),
+        "peak_regen_mw": float(np.max(regen)) / 1e6,
+        "peak_export_mw": max(0.0, float(-np.min(power_mw))),
+        "energy_hotel_kwh": e_hotel / 3.6e6,
+        "energy_compressor_kwh": e_compressor / 3.6e6,
         "energy_traction_kwh": e_traction / 3.6e6,
         "energy_regen_kwh": e_regen / 3.6e6,
         "energy_net_kwh": e_net / 3.6e6,
-        "regen_fraction_of_peak_ke": e_regen / max(ke_peak, 1.0),
-        "wh_per_pax_km": float(wh_per_pax_km),
+        "regen_fraction_of_peak_ke": e_regen / ke_peak,
+        "wh_per_pax_km": wh_per_km / p.passengers if p.passengers else None,
+        "wh_per_payload_tonne_km": wh_per_km * 1000 / p.payload_kg if p.payload_kg else None,
         "wh_per_tonne_km": float(e_net / 3600.0 / ((p.mass_kg / 1000.0) * p.route_km)),
         "tube_pressure_pa": float(p.tube_pressure_pa),
         "blockage": float(p.blockage),
         "effective_blockage": ks_peak.effective_blockage,
         "subsonic_choke_mach": ks_peak.subsonic_choke_mach,
-        "kantrowitz_mach": ks_peak.kantrowitz_mach,
+        "kantrowitz_mach": ks_peak.kantrowitz_mach if math.isfinite(ks_peak.kantrowitz_mach) else None,
         "kantrowitz_margin": ks_cruise.kantrowitz_margin,
         "cruise_regime": ks_cruise.regime,
         "peak_shock_pressure_ratio": float(max(s.shock_pressure_ratio for s in states)),
-        "choked_time_fraction": float(np.mean(choked_mask)),
+        "choked_time_fraction": float(np.sum((choked_mask[:-1].astype(float) + choked_mask[1:]) * dtv / 2) / t_arr[-1]),
         "speed_of_sound_mps": c_snd,
         "cruise_gap_mm": float(gap[i_peak]),
         "cruise_lift_to_drag": float(eds_lift_to_drag(float(v_arr.max()), p.eds_transition_mps)),

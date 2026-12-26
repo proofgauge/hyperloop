@@ -127,7 +127,11 @@ async function refresh() {
     ["Peak Power", m.peak_power_mw.toFixed(1) + " MW"],
     ["Kantrowitz Margin", m.kantrowitz_margin.toFixed(2)],
     ["Cruise Regime", m.cruise_regime],
-    ["Wh / pax-km", m.wh_per_pax_km.toFixed(1)],
+    m.wh_per_payload_tonne_km !== null
+      ? ["Wh / payload t-km", m.wh_per_payload_tonne_km.toFixed(1)]
+      : ["Wh / pax-km", m.wh_per_pax_km.toFixed(1)],
+    ["Net energy", m.energy_net_kwh.toFixed(1) + " kWh"],
+    ["Regen", m.energy_regen_kwh.toFixed(1) + " kWh"],
   ];
   document.getElementById("metrics").innerHTML = cards.map(function(c) {
     return '<div class="card"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div></div>';
@@ -177,6 +181,11 @@ def telemetry_payload(preset: str, ov: dict[str, float]) -> dict:
             "max_accel_g": p.max_accel_g,
             "mass_kg": p.mass_kg,
             "passengers": p.passengers,
+            "payload_kg": p.payload_kg,
+            "jerk_g_s": p.jerk_g_s,
+            "regen_efficiency": p.regen_efficiency,
+            "lim_efficiency": p.lim_efficiency,
+            "hotel_kw": p.hotel_kw,
             "compressor_mass_fraction": p.compressor_mass_fraction,
             "gravity": p.gravity,
             "gas": p.gas.name,
@@ -208,7 +217,7 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                 self._send(html_bytes, "text/html; charset=utf-8")
             elif parsed.path == "/api/telemetry":
                 preset, _, ov = parse_query(qs)
-                body = json.dumps(telemetry_payload(preset, ov), indent=2).encode("utf-8")
+                body = json.dumps(telemetry_payload(preset, ov), indent=2, allow_nan=False).encode("utf-8")
                 self._send(body, "application/json", "hyperloop-telemetry.json" if "download" in qs else None)
             elif parsed.path == "/api/render":
                 preset, phase, ov = parse_query(qs)
