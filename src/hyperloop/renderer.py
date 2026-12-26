@@ -406,10 +406,12 @@ def render_frame(
         draw.text((gx0 - round(5 * s), yq), f"{q * vmax:,.0f}", font=f_small, fill=TEXT_DIM, anchor="rm")
         pv = pmin + q * (pmax - pmin)
         draw.text((gx1 + round(5 * s), yq), f"{pv:.0f}", font=f_small, fill=TEXT_DIM, anchor="lm")
-    step = max(1, len(xk) // 600)
-    xs_ = gx0 + xk[::step] / p.route_km * (gx1 - gx0)
-    vy = gy1 - vk[::step] / vmax * (gy1 - gy0)
-    pyz = gy1 - (pw[::step] - pmin) / (pmax - pmin) * (gy1 - gy0)
+    # Keep both stations and short traction/braking peaks when decimating.
+    plot = np.unique(np.r_[np.linspace(0, len(xk) - 1, min(600, len(xk)), dtype=int),
+                           np.argmax(vk), np.argmax(pw), np.argmin(pw)])
+    xs_ = gx0 + xk[plot] / p.route_km * (gx1 - gx0)
+    vy = gy1 - vk[plot] / vmax * (gy1 - gy0)
+    pyz = gy1 - (pw[plot] - pmin) / (pmax - pmin) * (gy1 - gy0)
     zero_y = gy1 - (0 - pmin) / (pmax - pmin) * (gy1 - gy0)
     # power fill
     poly = list(zip(xs_, pyz, strict=True)) + [(xs_[-1], zero_y), (xs_[0], zero_y)]

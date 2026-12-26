@@ -74,6 +74,17 @@ distance_km = np.sum((trip.v_mps[1:] + trip.v_mps[:-1]) * h / 2) / 1000
 print(distance_km, trip.metrics["peak_jerk_g_s"], trip.t_s[-1])
 ```
 
+Use `hyperloop simulate --preset record-mach1 --json --series` to export
+the time, distance, speed, acceleration, Mach and net power arrays. A
+trapezoidal integral of `power_mw` against `t_s` divided by 3.6 gives kWh.
+
+The `choked_time_s` and `choked_time_fraction` metrics use exact crossing
+times on each constant-jerk segment. They include the compressor contribution
+to capacity and any cruise plateau. This catches short intervals that can
+fall entirely between samples. In the `transatlantic-vac` example the fraction
+is about 0.02856 even if the output contains only the segment boundaries.
+Power peaks and energy integrals still depend on sampling density.
+
 The net electrical energy in kWh equals traction plus compressor plus hotel
 loads minus recovered braking energy. The net power trace includes those
 same components. Gross regeneration can be positive even when the vehicle

@@ -32,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     sim = sub.add_parser("simulate", help="Print trip telemetry")
     _add_overrides(sim)
     sim.add_argument("--json", action="store_true", help="Emit JSON")
+    sim.add_argument("--series", action="store_true", help="Include trip samples in JSON")
 
     ren = sub.add_parser("render", help="Render one telemetry frame (PNG)")
     _add_overrides(ren)
@@ -73,7 +74,14 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "simulate":
+        if args.series and not args.json:
+            raise ValueError("--series requires --json")
         payload = telemetry_payload(args.preset, _overrides(args))
+        if args.series:
+            trip = simulate_preset(args.preset, _overrides(args))
+            payload["series"] = {name: getattr(trip, name).tolist() for name in (
+                "t_s", "x_m", "v_mps", "a_mps2", "mach", "power_mw",
+            )}
         if args.json:
             print(json.dumps(payload, indent=2, allow_nan=False))
         else:
