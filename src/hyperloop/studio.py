@@ -33,7 +33,7 @@ def build_studio_html() -> str:
     }
     options = "\n".join(f'<option value="{s.preset_id}">{s.title} ({s.preset_id})</option>' for s in list_presets())
     sliders = "\n".join(
-        f'<label>{lab} <strong id="v_{k}">-</strong></label>\n'
+        f'<label for="{k}">{lab} <strong id="v_{k}">-</strong></label>\n'
         f'<input id="{k}" type="range" min="{lo}" max="{hi}" step="{st}" />'
         for k, lab, lo, hi, st, _ in SLIDERS
     )
@@ -65,6 +65,14 @@ def build_studio_html() -> str:
   .card { background:#080e1d; border:1px solid var(--border); border-radius:6px; padding:10px; }
   .card .k { font-size:10px; color:var(--muted); }
   .card .v { font-size:14px; font-weight:bold; margin-top:4px; }
+
+@media (max-width: 920px) {
+  header { flex-wrap: wrap; gap: 8px; padding: 14px; }
+  main { grid-template-columns: minmax(0, 1fr); padding: 12px; gap: 12px; }
+  main > *, label, input, select { min-width: 0; }
+  .metrics { grid-template-columns: repeat(auto-fit, minmax(min(138px, 100%), 1fr)); }
+  .card { overflow-wrap: anywhere; }
+}
 </style>
 </head>
 <body>
@@ -81,7 +89,7 @@ def build_studio_html() -> str:
     """
         + sliders
         + """
-    <label>Trip Phase <strong id="v_phase">0.55</strong></label>
+    <label for="phase">Trip Phase <strong id="v_phase">0.55</strong></label>
     <input id="phase" type="range" min="0" max="1" step="0.01" value="0.55" />
     <button id="resetBtn" type="button">Reset Preset Defaults</button>
     <a class="btn alt" id="pngBtn" download="hyperloop-frame.png">Export PNG</a>
