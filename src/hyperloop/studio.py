@@ -45,6 +45,7 @@ def build_studio_html() -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>hyperloop studio</title>
 <style>
+:root { color-scheme: dark; }
   :root { --bg:#070b14; --panel:#0c1220; --border:#283858; --text:#e8effa; --muted:#8a9cba; --accent:#50e2ff; --amber:#ffb040; }
   * { box-sizing: border-box; }
   body { margin:0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--bg); color:var(--text); }
