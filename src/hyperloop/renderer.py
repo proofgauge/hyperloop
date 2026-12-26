@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from hyperloop import _gif
 from hyperloop.physics import (
     PodParams,
     TripResult,
@@ -498,8 +499,7 @@ def render_demo_gif(
     presets: tuple[str, ...] = ("kantrowitz-choke", "la-to-sf-express", "record-mach1"),
 ) -> Path:
     """Animated demo GIF: launch -> acceleration -> cruise, incl. Kantrowitz shock transition."""
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    _gif.validate(frames_per_preset * len(presets), fps)
     frames: list[Image.Image] = []
     for pid in presets:
         trip = simulate_preset(pid)
@@ -511,5 +511,4 @@ def render_demo_gif(
             phase = end_phase * u**1.3
             hi = render_frame(pid, phase=phase, width=width * 2, height=height * 2)
             frames.append(hi.resize((width, height), Image.Resampling.LANCZOS).convert("P", palette=Image.Palette.ADAPTIVE, colors=128))
-    frames[0].save(out, save_all=True, append_images=frames[1:], duration=int(1000 / fps), loop=0, optimize=True)
-    return out
+    return _gif.save(out_path, frames, fps)
