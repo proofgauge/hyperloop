@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 
+from hyperloop._output import PngOutput, check_output
 from hyperloop.presets import PRESET_ORDER, get_preset, list_presets
 from hyperloop.renderer import render_demo_gif, render_frame, render_proof_sheet, simulate_preset
 from hyperloop.studio import serve_studio, telemetry_payload
@@ -99,20 +99,20 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "render":
-        out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        render_frame(args.preset, phase=args.phase, width=args.width, height=args.height, overrides=_overrides(args)).save(out)
+        output = PngOutput(args.out)
+        image = render_frame(args.preset, phase=args.phase, width=args.width, height=args.height, overrides=_overrides(args))
+        out = output.save(image)
         print(f"wrote {out}")
         return 0
 
     if cmd == "sheet":
-        out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        render_proof_sheet(width=args.width).save(out)
+        output = PngOutput(args.out)
+        out = output.save(render_proof_sheet(width=args.width))
         print(f"wrote {out}")
         return 0
 
     if cmd == "demo":
+        check_output(args.out, ".gif")
         out = render_demo_gif(args.out, fps=args.fps)
         print(f"wrote {out} ({out.stat().st_size / 1e6:.2f} MB)")
         return 0
