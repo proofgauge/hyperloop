@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 
+from hyperloop._output import PngOutput, check_output
 from hyperloop.presets import PRESET_ORDER, get_preset, list_presets
 from hyperloop.renderer import render_demo_gif, render_frame, render_proof_sheet, simulate_preset
 from hyperloop.studio import serve_studio, telemetry_payload
@@ -32,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     sim = sub.add_parser("simulate", help="Print trip telemetry")
     _add_overrides(sim)
     sim.add_argument("--json", action="store_true", help="Emit JSON")
+    sim.add_argument("--series", action="store_true", help="Include trip samples in JSON")
 
     ren = sub.add_parser("render", help="Render one telemetry frame (PNG)")
     _add_overrides(ren)
@@ -55,7 +56,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return _run(args)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+def _run(args: argparse.Namespace) -> int:
     cmd = args.command or "list"
 
     if cmd == "list":
@@ -65,35 +74,45 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cmd == "simulate":
+        if args.series and not args.json:
+            raise ValueError("--series requires --json")
         payload = telemetry_payload(args.preset, _overrides(args))
+        if args.series:
+            trip = simulate_preset(args.preset, _overrides(args))
+            payload["series"] = {name: getattr(trip, name).tolist() for name in (
+                "t_s", "x_m", "v_mps", "a_mps2", "mach", "power_mw",
+            )}
         if args.json:
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(payload, indent=2, allow_nan=False))
         else:
             m = payload["metrics"]
             print(f"hyperloop :: {get_preset(args.preset).title}")
             for k in (
                 "trip_time_min", "peak_speed_kmh", "peak_mach", "peak_accel_g", "peak_power_mw", "peak_regen_mw",
-                "kantrowitz_margin", "cruise_regime", "energy_regen_kwh", "wh_per_pax_km", "wh_per_tonne_km",
+                "kantrowitz_margin", "cruise_regime", "energy_regen_kwh", "energy_net_kwh",
+                "wh_per_pax_km", "wh_per_tonne_km", "wh_per_payload_tonne_km",
             ):
                 v = m[k]
+                if v is None:
+                    continue
                 print(f"  {k:<22} {v:.3f}" if isinstance(v, float) else f"  {k:<22} {v}")
         return 0
 
     if cmd == "render":
-        out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        render_frame(args.preset, phase=args.phase, width=args.width, height=args.height, overrides=_overrides(args)).save(out)
+        output = PngOutput(args.out)
+        image = render_frame(args.preset, phase=args.phase, width=args.width, height=args.height, overrides=_overrides(args))
+        out = output.save(image)
         print(f"wrote {out}")
         return 0
 
     if cmd == "sheet":
-        out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        render_proof_sheet(width=args.width).save(out)
+        output = PngOutput(args.out)
+        out = output.save(render_proof_sheet(width=args.width))
         print(f"wrote {out}")
         return 0
 
     if cmd == "demo":
+        check_output(args.out, ".gif")
         out = render_demo_gif(args.out, fps=args.fps)
         print(f"wrote {out} ({out.stat().st_size / 1e6:.2f} MB)")
         return 0

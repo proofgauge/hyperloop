@@ -105,7 +105,7 @@ PRESETS: dict[str, PresetSpec] = {
             max_accel_g=0.30,
             jerk_g_s=0.03,
             mass_kg=90000.0,
-            passengers=1,
+            passengers=0,
             payload_kg=60000.0,
             hotel_kw=15.0,
         ),

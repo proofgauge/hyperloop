@@ -65,7 +65,10 @@ def test_isentropic_limit_monotonic_in_blockage() -> None:
 def test_kantrowitz_restart_mach_monotonic_in_blockage() -> None:
     betas = np.linspace(0.1, 0.7, 13)
     mk = [kantrowitz_state(2.0, b).kantrowitz_mach for b in betas]
-    assert all(a < b for a, b in zip(mk[:-1], mk[1:], strict=True))
+    # Above the strong-shock limit no finite passive restart exists.
+    assert np.isfinite(mk[:6]).all()
+    assert np.all(np.diff(mk[:6]) > 0)
+    assert np.isposinf(mk[6:]).all()
     ratios = kantrowitz_bypass_ratio(np.linspace(1.0, 4.0, 20))
     assert np.all(np.diff(ratios) < 0)
 
@@ -78,7 +81,7 @@ def test_kantrowitz_margin_decreases_with_blockage_and_increases_with_compressor
     assert base < 1.0 < boosted
 
 
-def test_choke_preset_forms_shock_and_express_is_laminar() -> None:
+def test_choke_preset_forms_shock_and_express_is_unchoked() -> None:
     choke = simulate_preset("kantrowitz-choke")
     assert choke.metrics["cruise_regime"] == "choked-shock"
     assert choke.metrics["peak_shock_pressure_ratio"] > 1.5
@@ -149,8 +152,13 @@ def test_regen_bounds_and_energy(preset_id: str) -> None:
     m = simulate_preset(preset_id).metrics
     assert m["energy_regen_kwh"] > 0.0
     assert 0.0 < m["regen_fraction_of_peak_ke"] < 1.0
-    assert m["energy_net_kwh"] < m["energy_traction_kwh"] + 1e-9
-    assert m["wh_per_pax_km"] > 0.0
+    gross = m["energy_traction_kwh"] + m["energy_compressor_kwh"] + m["energy_hotel_kwh"]
+    assert m["energy_net_kwh"] == pytest.approx(gross - m["energy_regen_kwh"])
+    assert 0 < m["energy_net_kwh"] < gross
+    if preset_id == "freight-heavy":
+        assert m["wh_per_pax_km"] is None and m["wh_per_payload_tonne_km"] > 0
+    else:
+        assert m["wh_per_pax_km"] > 0.0
     assert m["peak_regen_mw"] > 0.0
 
 

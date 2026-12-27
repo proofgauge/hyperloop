@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from hyperloop import _gif
 from hyperloop.physics import (
     PodParams,
     TripResult,
@@ -40,7 +41,7 @@ _FONTS = {
 }
 
 REGIME_LABEL = {
-    "unchoked-subsonic": "LAMINAR BYPASS",
+    "unchoked-subsonic": "UNCHOKED BYPASS",
     "choked-subsonic": "CHOKED BYPASS",
     "choked-shock": "CHOKED SHOCK",
     "started-supersonic": "STARTED SUPERSONIC",
@@ -349,7 +350,7 @@ def render_frame(
         pts = []
         for yy_ in np.linspace(-r_tube + 2, r_tube - 2, 40):
             pts.append((nose_x + standoff + 0.22 * r_tube * (yy_ / r_tube) ** 2, cy + yy_))
-        lab = f"NORMAL SHOCK  p2/p1 {ks.shock_pressure_ratio:.2f}"
+        lab = f"SHOCK MODEL  p/p_tube {ks.shock_pressure_ratio:.2f}"
         lw = gd.textlength(lab, font=f_small)
         shock_r = nose_x + standoff + 0.05 * r_tube
         if shock_r + round(12 * s) + lw < tx1 - round(10 * s):
@@ -406,10 +407,12 @@ def render_frame(
         draw.text((gx0 - round(5 * s), yq), f"{q * vmax:,.0f}", font=f_small, fill=TEXT_DIM, anchor="rm")
         pv = pmin + q * (pmax - pmin)
         draw.text((gx1 + round(5 * s), yq), f"{pv:.0f}", font=f_small, fill=TEXT_DIM, anchor="lm")
-    step = max(1, len(xk) // 600)
-    xs_ = gx0 + xk[::step] / p.route_km * (gx1 - gx0)
-    vy = gy1 - vk[::step] / vmax * (gy1 - gy0)
-    pyz = gy1 - (pw[::step] - pmin) / (pmax - pmin) * (gy1 - gy0)
+    # Keep both stations and short traction/braking peaks when decimating.
+    plot = np.unique(np.r_[np.linspace(0, len(xk) - 1, min(600, len(xk)), dtype=int),
+                           np.argmax(vk), np.argmax(pw), np.argmin(pw)])
+    xs_ = gx0 + xk[plot] / p.route_km * (gx1 - gx0)
+    vy = gy1 - vk[plot] / vmax * (gy1 - gy0)
+    pyz = gy1 - (pw[plot] - pmin) / (pmax - pmin) * (gy1 - gy0)
     zero_y = gy1 - (0 - pmin) / (pmax - pmin) * (gy1 - gy0)
     # power fill
     poly = list(zip(xs_, pyz, strict=True)) + [(xs_[-1], zero_y), (xs_[0], zero_y)]
@@ -433,19 +436,25 @@ def render_frame(
     draw.ellipse([xc - 3 * s, gy1 - vk[i] / vmax * (gy1 - gy0) - 3 * s, xc + 3 * s, gy1 - vk[i] / vmax * (gy1 - gy0) + 3 * s], fill=CYAN)
     draw.text((tx0 + round(8 * s), py0 + round(4 * s)), "km/h", font=f_small, fill=CYAN)
     draw.text((tx1 - round(8 * s), py0 + round(4 * s)), "LIM MW", font=f_small, fill=AMBER, anchor="ra")
-    draw.text(((gx0 + gx1) / 2, py0 + round(4 * s)), "VELOCITY & PROPULSION POWER vs DISTANCE", font=f_small, fill=TEXT_MUTED, anchor="ma")
+    draw.text(((gx0 + gx1) / 2, py0 + round(4 * s)), "VELOCITY & NET POWER vs DISTANCE", font=f_small, fill=TEXT_MUTED, anchor="ma")
     draw.text((gx0, gy1 + round(3 * s)), "0 km", font=f_small, fill=TEXT_DIM)
     draw.text((gx1, gy1 + round(3 * s)), f"{p.route_km:,.0f} km", font=f_small, fill=TEXT_DIM, anchor="ra")
 
     # ---------------- HUD
     hy0, hy1 = round(446 * s), height - round(8 * s)
+    if p.payload_kg > 0:
+        energy_key, energy_unit = "wh_per_payload_tonne_km", "Wh/t-km cargo"
+    elif p.passengers > 0:
+        energy_key, energy_unit = "wh_per_pax_km", "Wh/pax-km"
+    else:
+        energy_key, energy_unit = "wh_per_tonne_km", "Wh/t-km gross"
     cells = [
         ("SPEED", f"{v * 3.6:,.0f} km/h", f"Mach {mach:.2f}", CYAN),
         ("TUBE PRESSURE", f"{p.tube_pressure_pa:,.0f} Pa", p.gas.name, TEXT_MAIN),
         ("BLOCKAGE beta", f"{beta:.2f}", f"eff {ks.effective_blockage:.2f}" if p.compressor_mass_fraction > 0 else "A_pod/A_tube", TEXT_MAIN),
-        ("KANTROWITZ MARGIN", f"{ks.kantrowitz_margin:.2f}", "choked" if ks.choked else "margin > 1 ok", rcol),
+        ("KANTROWITZ MARGIN", f"{ks.kantrowitz_margin:.2f}", "choked" if ks.choked else "unchoked", rcol),
         ("TRIP TIME", f"{m['trip_time_min']:.1f} min", f"peak {m['peak_accel_g']:.2f} G", GOLD),
-        ("ENERGY", f"{m['wh_per_pax_km']:.1f}" if p.payload_kg <= 0 else f"{m['wh_per_tonne_km']:.1f}", "Wh/pax-km" if p.payload_kg <= 0 else "Wh/t-km cargo", GREEN),
+        ("ENERGY", f"{m[energy_key]:.1f}", energy_unit, GREEN),
     ]
     n = len(cells)
     gap = round(6 * s)
@@ -490,18 +499,16 @@ def render_demo_gif(
     presets: tuple[str, ...] = ("kantrowitz-choke", "la-to-sf-express", "record-mach1"),
 ) -> Path:
     """Animated demo GIF: launch -> acceleration -> cruise, incl. Kantrowitz shock transition."""
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    _gif.validate(frames_per_preset * len(presets), fps)
     frames: list[Image.Image] = []
     for pid in presets:
         trip = simulate_preset(pid)
         cruise_idx = np.nonzero(trip.phase >= 1)[0]
-        end_phase = float(cruise_idx[0] / (len(trip.t_s) - 1)) if len(cruise_idx) else 0.3
+        end_phase = float(trip.t_s[cruise_idx[0]] / trip.t_s[-1]) if len(cruise_idx) else 0.3
         end_phase = min(0.75, end_phase + 0.25)
         for k in range(frames_per_preset):
             u = k / max(1, frames_per_preset - 1)
             phase = end_phase * u**1.3
             hi = render_frame(pid, phase=phase, width=width * 2, height=height * 2)
             frames.append(hi.resize((width, height), Image.Resampling.LANCZOS).convert("P", palette=Image.Palette.ADAPTIVE, colors=128))
-    frames[0].save(out, save_all=True, append_images=frames[1:], duration=int(1000 / fps), loop=0, optimize=True)
-    return out
+    return _gif.save(out_path, frames, fps)

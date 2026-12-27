@@ -33,7 +33,7 @@ def build_studio_html() -> str:
     }
     options = "\n".join(f'<option value="{s.preset_id}">{s.title} ({s.preset_id})</option>' for s in list_presets())
     sliders = "\n".join(
-        f'<label>{lab} <strong id="v_{k}">-</strong></label>\n'
+        f'<label for="{k}">{lab} <strong id="v_{k}">-</strong></label>\n'
         f'<input id="{k}" type="range" min="{lo}" max="{hi}" step="{st}" />'
         for k, lab, lo, hi, st, _ in SLIDERS
     )
@@ -45,6 +45,7 @@ def build_studio_html() -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>hyperloop studio</title>
 <style>
+:root { color-scheme: dark; }
   :root { --bg:#070b14; --panel:#0c1220; --border:#283858; --text:#e8effa; --muted:#8a9cba; --accent:#50e2ff; --amber:#ffb040; }
   * { box-sizing: border-box; }
   body { margin:0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--bg); color:var(--text); }
@@ -65,6 +66,14 @@ def build_studio_html() -> str:
   .card { background:#080e1d; border:1px solid var(--border); border-radius:6px; padding:10px; }
   .card .k { font-size:10px; color:var(--muted); }
   .card .v { font-size:14px; font-weight:bold; margin-top:4px; }
+
+@media (max-width: 920px) {
+  header { flex-wrap: wrap; gap: 8px; padding: 14px; }
+  main { grid-template-columns: minmax(0, 1fr); padding: 12px; gap: 12px; }
+  main > *, label, input, select { min-width: 0; }
+  .metrics { grid-template-columns: repeat(auto-fit, minmax(min(138px, 100%), 1fr)); }
+  .card { overflow-wrap: anywhere; }
+}
 </style>
 </head>
 <body>
@@ -81,7 +90,7 @@ def build_studio_html() -> str:
     """
         + sliders
         + """
-    <label>Trip Phase <strong id="v_phase">0.55</strong></label>
+    <label for="phase">Trip Phase <strong id="v_phase">0.55</strong></label>
     <input id="phase" type="range" min="0" max="1" step="0.01" value="0.55" />
     <button id="resetBtn" type="button">Reset Preset Defaults</button>
     <a class="btn alt" id="pngBtn" download="hyperloop-frame.png">Export PNG</a>
@@ -127,7 +136,11 @@ async function refresh() {
     ["Peak Power", m.peak_power_mw.toFixed(1) + " MW"],
     ["Kantrowitz Margin", m.kantrowitz_margin.toFixed(2)],
     ["Cruise Regime", m.cruise_regime],
-    ["Wh / pax-km", m.wh_per_pax_km.toFixed(1)],
+    m.wh_per_payload_tonne_km !== null
+      ? ["Wh / payload t-km", m.wh_per_payload_tonne_km.toFixed(1)]
+      : ["Wh / pax-km", m.wh_per_pax_km.toFixed(1)],
+    ["Net energy", m.energy_net_kwh.toFixed(1) + " kWh"],
+    ["Regen", m.energy_regen_kwh.toFixed(1) + " kWh"],
   ];
   document.getElementById("metrics").innerHTML = cards.map(function(c) {
     return '<div class="card"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div></div>';
@@ -177,6 +190,11 @@ def telemetry_payload(preset: str, ov: dict[str, float]) -> dict:
             "max_accel_g": p.max_accel_g,
             "mass_kg": p.mass_kg,
             "passengers": p.passengers,
+            "payload_kg": p.payload_kg,
+            "jerk_g_s": p.jerk_g_s,
+            "regen_efficiency": p.regen_efficiency,
+            "lim_efficiency": p.lim_efficiency,
+            "hotel_kw": p.hotel_kw,
             "compressor_mass_fraction": p.compressor_mass_fraction,
             "gravity": p.gravity,
             "gas": p.gas.name,
@@ -208,7 +226,7 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                 self._send(html_bytes, "text/html; charset=utf-8")
             elif parsed.path == "/api/telemetry":
                 preset, _, ov = parse_query(qs)
-                body = json.dumps(telemetry_payload(preset, ov), indent=2).encode("utf-8")
+                body = json.dumps(telemetry_payload(preset, ov), indent=2, allow_nan=False).encode("utf-8")
                 self._send(body, "application/json", "hyperloop-telemetry.json" if "download" in qs else None)
             elif parsed.path == "/api/render":
                 preset, phase, ov = parse_query(qs)
